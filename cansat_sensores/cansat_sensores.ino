@@ -1,8 +1,8 @@
 /*
-  CANSAT - LEITURA DE SENSORES E AUDIO I2S (exFAT) 
-  ARQUITETURA: PRODUTOR-CONSUMIDOR (COM CAPTURA DE CÓDIGO DE ERRO DO SD)
-  FORMATO CSV: Padrão Internacional (Delimitador: Vírgula / Decimal: Ponto)
-  PROTEÇÃO SD: HARD RESET EM CASO DE FALHA (SEM PRÉ-ALOCAÇÃO)
+  CANSAT MERCÚRIO - LEITURA DE SENSORES E ÁUDIO I2S (SdFat / exFAT)
+  Arquitetura produtor-consumidor:
+    - Core 1 (loop): lê os sensores e acumula linhas CSV em RAM.
+    - Core 0 (sdManagerTask): grava áudio I2S continuamente e descarrega o CSV no SD.
 */
 
 #include <Wire.h>
@@ -53,7 +53,8 @@ FsFile audioFile;
 FsFile csvFile;
 FsFile errorFile;
 
-char csvBuffer[BUFFER_CSV] = ""; //Onde os dados CSV são guardadados antes de serem enviados ao cartão SD
+// Buffer em RAM onde as linhas CSV acumulam antes da gravação em lote no SD
+char csvBuffer[BUFFER_CSV] = "";
 
 bool mpuOk = false;
 bool bmpOk = false;
@@ -76,18 +77,17 @@ const uint8_t MAX_FALHAS_CONSECUTIVAS = 3;
 
 const int SAMPLE_RATE = 16000;
 
-// ---------- CALIBRAÇÃO (mesma abordagem da aviônica) ----------
+// ---------- CALIBRAÇÃO ----------
 #define PERFORM_CALIBRATION true
-const int altitudeReadQuantity = 5; // Leituras para a altitude inicial
-float initialAltitude = 0;          // Offset de altitude medido no solo
+const int altitudeReadQuantity = 5;
+float initialAltitude = 0; // Altitude de referência no solo (subtraída nas leituras de voo)
 float accelBiasX = 0, accelBiasY = 0, accelBiasZ = 0;
 float accelScale = 1.0f;
 float gyroBiasX = 0, gyroBiasY = 0, gyroBiasZ = 0;
-float shtTempOffset = 0;  // Offset SHT30 vs BMP280
-float dsTempOffset = 0;   // Offset DS18B20 vs SHT30
+float shtTempOffset = 0; // Diferença média (SHT30 - BMP280) medida no solo
+float dsTempOffset = 0;  // Diferença média (DS18B20 - SHT30) medida no solo
 
 // Protótipos
-void sdInit(void);
 void i2sInit(void);
 bool verificaMicrofoneINMP441(void);
 void atualizarCabecalhoWAV(FsFile &arquivo);
@@ -95,13 +95,11 @@ void escreverCabecalhoCSV(void);
 void sdManagerTask(void *pvParameters);
 void enviaParaRAM(float accX, float accY, float accZ, float gyroX, float gyroY, float gyroZ, float tempMpu, float tempBmp, float pressao, float altitude, float tempSht, float umidSht, float tempDs);
 
-// =====================
-// CABEÇALHO WAV DINÂMICO
-// =====================
+// Atualiza os campos de tamanho nos 44 bytes iniciais do arquivo WAV (PCM 16-bit mono)
 void atualizarCabecalhoWAV(FsFile &arquivo) {
-  if (tamanhoDadosAudio == 0) return; // Sem dados ainda, nada para atualizar
+  if (tamanhoDadosAudio == 0) return;
 
-  byte header[44] = {0}; // Inicializa com zeros (bytes residuais seguros)
+  byte header[44] = {0};
   uint32_t tamanhoTotalArquivo = tamanhoDadosAudio + 36;
 
   uint16_t numChannels = 1;
@@ -144,13 +142,13 @@ void atualizarCabecalhoWAV(FsFile &arquivo) {
   uint32_t posicaoAtual = arquivo.position();
   if (!arquivo.seek(0)) {
     salvar_erro("Falha ao posicionar no início do WAV para atualizar o cabeçalho");
-    return; // Posição original ainda é válida, seguro retornar
+    return;
   }
   bool escreveu = (arquivo.write(header, 44) == 44);
   if (!escreveu) {
     salvar_erro("Falha ao escrever o cabeçalho WAV no cartão");
   }
-  // SEMPRE restaurar a posição — nunca retornar antes disso
+  // Restaura o cursor de escrita para não sobrescrever o início do áudio nas próximas gravações
   if (!arquivo.seek(posicaoAtual)) {
     salvar_erro("Falha ao restaurar posição — usando fim do arquivo");
     if (!arquivo.seek(arquivo.size())) {
@@ -159,17 +157,16 @@ void atualizarCabecalhoWAV(FsFile &arquivo) {
   }
 }
 
-//Escreve a linha de cabeçalho somente se o CSV estiver vazio (novo arquivo)
 void escreverCabecalhoCSV() {
   if (!csvFile || csvFile.size() != 0) return;
   csvFile.print(CSV_CABECALHO);
   csvFile.sync();
 }
 
-//Erros de montagem ficam no buffer pré-SD e são despejados quando o cartão monta
+// Reinicia o barramento SPI e tenta montar o SD; falhas antes da montagem ficam em erroBufferPreSD
 bool montar_SD(uint8_t maximo_tentativas, uint8_t mhz){
   uint8_t tentativas = 0;
-  // Delay antes de resetar o SPI para evitar estado inválido (ex.: remoção quente do cartão)
+  // Delay antes de resetar o SPI para evitar estado inválido após desconexão/ruído no cartão
   delay(100);
   sd_spi.end(); 
   sd_spi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
@@ -190,26 +187,24 @@ bool montar_SD(uint8_t maximo_tentativas, uint8_t mhz){
     return false;
   }
 
-  // Reabre o arquivo de erros em modo append para garantir escrita e despejar buffer
   if (errorFile) errorFile.close();
   errorFile = SD.open(ERROR_FILE, O_WRITE | O_CREAT | O_APPEND);
 
-  // Cabeçalho: só escreve se o arquivo for novo (primeira linha sempre será a inicialização)
   if (errorFile && errorFile.size() == 0) {
     errorFile.printf("Inicializando \"erros.txt\" em %lu ms\n\n", millis());
     errorFile.sync();
   }
 
-  // Despeja o buffer acumulado durante as tentativas offline ANTES da msg de recuperação
+  // Grava os erros ocorridos antes da montagem do SD antes de registrar a recuperação
   esvaziarBufferErrosPreSD();
 
   if(tentativas > 0)
     salvar_erro("O cartão se recuperou na tentativa %u", (unsigned)tentativas);
 
-  // Reabre os arquivos de dados para evitar handles obsoletos (stale handles)
+  // Reabre os arquivos após remontar o SD para evitar handles obsoletos (stale handles)
   if (csvFile) csvFile.close();
   csvFile = SD.open(LOG_FILE, O_WRITE | O_CREAT | O_APPEND);
-  escreverCabecalhoCSV(); //Se o cartão criou um CSV novo durante a recuperação, garante o cabeçalho
+  escreverCabecalhoCSV();
 
   if (audioFile) {
     audioFile.close();
@@ -265,15 +260,12 @@ void esvaziarBufferErrosPreSD() {
   }
 }
 
-// =====================
-// CALIBRAÇÃO ROBUSTA À ORIENTAÇÃO + VALIDAÇÃO
-// =====================
+// Calibra escala/bias do acelerômetro (independente da orientação) e bias do giroscópio
 void calibrarMPU() {
   Serial.println("Calibrando MPU6050...");
   Serial.println("Mantenha a placa estatica por 5 segundos.");
   delay(5000);
 
-  // ---- A. Calibração robusta à orientação ----
   const int amostras = 100;
   sensors_event_t a, g, temp;
   double somaAx = 0, somaAy = 0, somaAz = 0;
@@ -290,18 +282,15 @@ void calibrarMPU() {
   float meanAy = (float)(somaAy / amostras);
   float meanAz = (float)(somaAz / amostras);
 
-  // Vetor de repouso medido
+  // Normaliza a magnitude da gravidade em repouso para 9,80665 m/s²
   float mag = sqrt(meanAx * meanAx + meanAy * meanAy + meanAz * meanAz);
-
-  // Fator de escala: corrigir magnitude para 9.80665
   accelScale = 9.80665f / mag;
 
-  // Vetor unitário da gravidade medida (direção real do sensor)
   float gx = meanAx / mag;
   float gy = meanAy / mag;
   float gz = meanAz / mag;
 
-  // Bias calculado DEPOIS da escala (resíduo — deve ser ~0 se escala estiver correta)
+  // Bias residual após a correção de escala
   float scaledMeanX = meanAx * accelScale;
   float scaledMeanY = meanAy * accelScale;
   float scaledMeanZ = meanAz * accelScale;
@@ -309,7 +298,6 @@ void calibrarMPU() {
   accelBiasY = scaledMeanY - gy * 9.80665f;
   accelBiasZ = scaledMeanZ - gz * 9.80665f;
 
-  // Gyro: média simples (bias = offset)
   gyroBiasX = (float)(somaGx / amostras);
   gyroBiasY = (float)(somaGy / amostras);
   gyroBiasZ = (float)(somaGz / amostras);
@@ -319,7 +307,7 @@ void calibrarMPU() {
   Serial.printf("Gyro  bias X/Y/Z (rad/s): %.4f, %.4f, %.4f\n",
                 gyroBiasX, gyroBiasY, gyroBiasZ);
 
-  // ---- B. Validação pós-calibração ----
+  // Validação pós-calibração: confere se |a| ≈ 9,81 m/s² e resíduo do gyro <= 5 °/s
   const int validacaoAmostras = 50;
   somaAx = 0; somaAy = 0; somaAz = 0;
   somaGx = 0; somaGy = 0; somaGz = 0;
@@ -395,21 +383,20 @@ void calibrarTemperatura() {
   float mediaSht = nSht > 0 ? somaSht / nSht : 0;
   float mediaDs  = nDs  > 0 ? somaDs  / nDs  : 0;
 
-  // SHT30 é mais preciso (±0.3°C) → usa BMP como referência relativa
+  // Alinha SHT30 em relação ao BMP280 e DS18B20 em relação ao SHT30
   if (nSht > 0 && nBmp > 0) {
     shtTempOffset = mediaSht - mediaBmp;
     Serial.printf("SHT30 vs BMP: media SHT=%.2f, media BMP=%.2f, offset=%.3f C\n",
                   mediaSht, mediaBmp, shtTempOffset);
   }
 
-  // DS18B20 usa SHT30 como referência (mais preciso)
   if (nDs > 0 && nSht > 0) {
     dsTempOffset = mediaDs - mediaSht;
     Serial.printf("DS18B20 vs SHT: media DS=%.2f, media SHT=%.2f, offset=%.3f C\n",
                   mediaDs, mediaSht, dsTempOffset);
   }
 
-  // Validação: offsets fora de ±5°C indicam problema
+  // Offsets fora de ±5°C indicam falha de leitura ou sensor aquecido/danificado
   bool shtOk2 = (nSht == 0) || (fabs(shtTempOffset) <= 5.0f);
   bool dsOk2  = (nDs  == 0) || (fabs(dsTempOffset)  <= 5.0f);
 
@@ -474,7 +461,6 @@ void setup() {
     Serial.println("FALHOU");
   }
 
-  // Calibra os offsets de temperatura após todos os sensores estarem prontos
   if ((bmpOk || shtOk) && dsOk) calibrarTemperatura();
 
   // ----- INICIALIZAÇÃO I2S E SD -----
@@ -494,12 +480,10 @@ void setup() {
 
   if (sdOk) {
     errorFile = SD.open(ERROR_FILE, O_WRITE | O_CREAT | O_APPEND);
-
-    // Despeja no arquivo os erros que ocorreram antes do SD estar pronto
     esvaziarBufferErrosPreSD();
 
     csvFile = SD.open(LOG_FILE, O_WRITE | O_CREAT | O_APPEND);
-    escreverCabecalhoCSV(); //Só adiciona o cabeçalho se o CSV for novo (vazio)
+    escreverCabecalhoCSV();
 
     if (SD.exists(AUDIO_FILE)) {
       if (!SD.remove(AUDIO_FILE)) {
@@ -536,7 +520,7 @@ void setup() {
     Serial.println("=== Setup cancelado ==="); 
 }
 
-// O LOOP APENAS PRODUZ DADOS PARA A RAM
+// Core 1 (produtor): coleta leituras dos sensores a ~5 Hz e envia para o buffer em RAM
 void loop() {
   float accX = 0, accY = 0, accZ = 0, gyroX = 0, gyroY = 0, gyroZ = 0, tempMpu = 0;
   float tempBmp = 0, pressao = 0, altitude = 0; 
@@ -566,6 +550,7 @@ void loop() {
     tempDs = ds18b20.getTempCByIndex(0) - dsTempOffset;
   }
 
+  // Descomente abaixo para depurar as leituras dos sensores no Monitor Serial
   // Serial.println("\n===== LEITURA " + String(pacoteId) + " =====");
   // Serial.printf("MPU  -> acc: %.2f %.2f %.2f | gyro: %.2f %.2f %.2f | T: %.2f C\n", accX, accY, accZ, gyroX, gyroY, gyroZ, tempMpu);
   // Serial.printf("BMP  -> T: %.2f C | P: %.2f hPa | Alt: %.2f m\n", tempBmp, pressao, altitude);
@@ -577,26 +562,6 @@ void loop() {
   pacoteId++; 
   delay(200);
 }
-
-// =====================
-// Inicialização do SD e I2S
-// =====================
-// void sdInit(void) {
-//   sd_spi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-
-//   if (!SD.begin(SdSpiConfig(SD_CS, SHARED_SPI, SD_SCK_MHZ(1), &sd_spi))) {
-//     Serial.println("Falha ao montar SD.");
-//     // Imprime o código técnico interno da biblioteca SdFat em caso de falha de montagem
-//     Serial.print("Erro SD - Code: 0x");
-//     Serial.print(SD.card()->errorCode(), HEX);
-//     Serial.print(", Data: 0x");
-//     Serial.println(SD.card()->errorData(), HEX);
-//     return;
-//   }
-  
-//   sdOk = true;
-//   Serial.println("Cartão SD pronto a 1MHz.");
-// }
 
 void i2sInit() {
   i2s_config_t i2s_config = {
@@ -671,9 +636,7 @@ void enviaParaRAM(float accX, float accY, float accZ, float gyroX, float gyroY, 
   }
 }
 
-// =====================
-// TAREFA MESTRA DO CARTÃO SD (Consumidor)
-// =====================
+// Core 0 (consumidor): grava áudio I2S, descarrega o buffer CSV e sincroniza arquivos no SD
 void sdManagerTask(void *pvParameters) {
   const int SAMPLES = 512;
   int32_t buffer32[SAMPLES]; 
@@ -685,20 +648,18 @@ void sdManagerTask(void *pvParameters) {
   uint32_t ultimoSync = millis();
   char localCsvBuffer[BUFFER_CSV] = "";
 
-  // if(falha_inicial_SD) return;
   while(1) {
-    
-    // SE HOUVER FALHA, IMPRIME O CÓDIGO DE ERRO DO HARDWARE ANTES DE REINICIAR
     if (!sdOk) {
       Serial.println("Saindo de sdManagerTask");
       return;
     }
 
-    // 1. GRAVA O ÁUDIO CONTÍNUO (32-bit para 16-bit com proteção anticlipping)
+    // 1. Grava áudio I2S convertendo de 32-bit (INMP441) para PCM 16-bit com saturação
     esp_err_t result = i2s_read(I2S_NUM_0, &buffer32, sizeof(buffer32), &bytesRead, pdMS_TO_TICKS(100));
     if (result == ESP_OK && bytesRead > 0 && sdOk && audioFile) {
       int samplesRead = bytesRead / 4;
       for(int i = 0; i < samplesRead; i++) {
+        // Deslocamento >> 14 reduz de 32-bit para 16-bit aplicando ganho digital (+4x em relação a >> 16)
         int32_t amostraComGanho = buffer32[i] >> 14;
         if (amostraComGanho > 32767) {
           amostraComGanho = 32767;
@@ -732,7 +693,7 @@ void sdManagerTask(void *pvParameters) {
       }
     }
 
-    // 2. DESCARREGA O CSV A CADA 2 SEGUNDOS
+    // 2. Descarrega o buffer CSV para o SD a cada 2 s
     if (millis() - ultimoWriteCSV >= 2000) {
       localCsvBuffer[0] = '\0';
       bool temDadosParaGravar = false;
@@ -740,7 +701,7 @@ void sdManagerTask(void *pvParameters) {
       if (xSemaphoreTake(ramMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
         if (csvBuffer[0] != '\0') {
           strncpy(localCsvBuffer, csvBuffer, sizeof(localCsvBuffer) - 1);
-          csvBuffer[0] = '\0'; //Indica que o buffer está vazio
+          csvBuffer[0] = '\0';
           temDadosParaGravar = true;
         }
         xSemaphoreGive(ramMutex);
@@ -750,7 +711,7 @@ void sdManagerTask(void *pvParameters) {
         size_t escr = csvFile.print(localCsvBuffer);
         if(escr > 0) {
           falhasConsecutivas = 0;
-          if(numero_lote % 10 == 0){ //A cada 10 lotes
+          if(numero_lote % 10 == 0){
             Serial.printf("-> Lote %u CSV salvo no SD! Bytes: ", numero_lote);
             Serial.println(escr);
           }
@@ -774,7 +735,7 @@ void sdManagerTask(void *pvParameters) {
       ultimoWriteCSV = millis();
     }
 
-    // 3. SINCRONIZADOR UNIFICADO (A cada 3s, consolida áudio e CSV de forma simultânea)
+    // 3. Sincroniza WAV e CSV no cartão a cada 3 s para reduzir perda de dados em queda de energia
     if (millis() - ultimoSync >= 3000) {
       if (sdOk) {
         if (audioFile) {
@@ -794,6 +755,7 @@ void sdManagerTask(void *pvParameters) {
       ultimoSync = millis();
     }
     
+    // Cede tempo de CPU no Core 0 para evitar disparo do Task Watchdog
     vTaskDelay(1 / portTICK_PERIOD_MS);
   }
 }
